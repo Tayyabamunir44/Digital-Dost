@@ -1,21 +1,24 @@
 """
 Digital Dost - AI digital literacy helper (Urdu / Roman Urdu / English)
-Single-file MVP: Streamlit + Google Gemini (free tier) + gTTS (free).
+Single-file MVP: Streamlit + Groq API (free tier) + gTTS (free).
 
 Secrets needed (Streamlit Cloud -> App settings -> Secrets):
-    GEMINI_API_KEY = "your-key-from-aistudio.google.com"
+    GROQ_API_KEY = "your-key-from-console.groq.com"
 Optional:
-    GEMINI_MODEL = "gemini-2.5-flash"
-    GEMINI_FALLBACK_MODEL = "gemini-2.5-flash-lite"
+    GROQ_MODEL = "llama-3.3-70b-versatile"
+    GROQ_FALLBACK_MODEL = "llama-3.1-8b-instant"
+    GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"
+    GROQ_STT_MODEL = "whisper-large-v3-turbo"
 """
 
+import base64
 import io
 import json
 import re
 
 import streamlit as st
-from google import genai
-from google.genai import types
+import pdfplumber
+from groq import Groq
 from gtts import gTTS
 from pydantic import BaseModel
 
@@ -24,8 +27,10 @@ from pydantic import BaseModel
 # --------------------------------------------------------------------------
 st.set_page_config(page_title="Digital Dost", page_icon="🤝", layout="centered")
 
-MODEL = st.secrets.get("GEMINI_MODEL", "gemini-2.5-flash")
-FALLBACK_MODEL = st.secrets.get("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash-lite")
+MODEL = st.secrets.get("GROQ_MODEL", "llama-3.3-70b-versatile")
+FALLBACK_MODEL = st.secrets.get("GROQ_FALLBACK_MODEL", "llama-3.1-8b-instant")
+VISION_MODEL = st.secrets.get("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
+STT_MODEL = st.secrets.get("GROQ_STT_MODEL", "whisper-large-v3-turbo")
 MAX_CALLS_PER_SESSION = 60
 MAX_FILE_MB = 5
 
@@ -127,14 +132,14 @@ def inject_css():
 
 
 # --------------------------------------------------------------------------
-# Gemini helpers
+# Groq helpers
 # --------------------------------------------------------------------------
 @st.cache_resource
 def get_client():
-    key = st.secrets.get("GEMINI_API_KEY", None)
+    key = st.secrets.get("GROQ_API_KEY", None)
     if not key:
         return None
-    return genai.Client(api_key=key)
+    return Groq(api_key=key, timeout=30.0, max_retries=1)
 
 
 SYSTEM_DOST = """You are "Dost", a patient, respectful friend who helps beginners, elderly people and rural
@@ -155,28 +160,29 @@ def check_budget():
     return st.session_state.calls <= MAX_CALLS_PER_SESSION
 
 
-def _config(system=None, temperature=0.3, json_schema=None):
-    kwargs = dict(temperature=temperature)
-    if system:
-        kwargs["system_instruction"] = system
-    if json_schema is not None:
-        kwargs["response_mime_type"] = "application/json"
-        kwargs["response_schema"] = json_schema
-    return types.GenerateContentConfig(**kwargs)
-
-
-def generate(contents, system=None, temperature=0.3, json_schema=None):
-    """Non-streaming call with fallback model. Returns text or None."""
+def generate(user_content, system=None, temperature=0.3, json_schema=None, vision=False):
+    """Non-streaming call with fallback model. Returns text or None.
+    user_content: a string, or a list of content parts (text + image_url) for vision."""
     client = get_client()
     if client is None or not check_budget():
         return None
-    for model in (MODEL, FALLBACK_MODEL):
+    if json_schema is not None:
+        hint = "\nReturn ONLY valid JSON matching this JSON schema, nothing else:\n" + json.dumps(json_schema.model_json_schema())
+        system = (system or "") + hint
+    messages = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": user_content})
+    kwargs = {"temperature": temperature}
+    if json_schema is not None:
+        kwargs["response_format"] = {"type": "json_object"}
+    models = (VISION_MODEL,) if vision else (MODEL, FALLBACK_MODEL)
+    for model in models:
         try:
-            resp = client.models.generate_content(
-                model=model, contents=contents, config=_config(system, temperature, json_schema)
-            )
-            if resp.text:
-                return resp.text
+            resp = client.chat.completions.create(model=model, messages=messages, **kwargs)
+            text = resp.choices[0].message.content
+            if text:
+                return text
         except Exception:
             continue
     return None
@@ -186,25 +192,26 @@ def stream_chat(history, extra=""):
     """Streaming chat. Yields text chunks; yields a friendly message on failure."""
     client = get_client()
     if client is None:
-        yield "⚠️ GEMINI_API_KEY is missing. Add it in Streamlit Secrets."
+        yield "⚠️ GROQ_API_KEY is missing. Add it in Streamlit Secrets."
         return
     if not check_budget():
         yield t("busy")
         return
     system = SYSTEM_DOST + f"\nAlways reply in: {LANGS[st.session_state.lang]}." + extra
-    contents = [
-        types.Content(role="user" if m["role"] == "user" else "model", parts=[types.Part.from_text(text=m["content"])])
-        for m in history
+    messages = [{"role": "system", "content": system}] + [
+        {"role": m["role"], "content": m["content"]} for m in history
     ]
     for model in (MODEL, FALLBACK_MODEL):
         try:
             got_any = False
-            for chunk in client.models.generate_content_stream(
-                model=model, contents=contents, config=_config(system, 0.3)
-            ):
-                if chunk.text:
+            stream = client.chat.completions.create(
+                model=model, messages=messages, temperature=0.3, stream=True
+            )
+            for chunk in stream:
+                piece = chunk.choices[0].delta.content
+                if piece:
                     got_any = True
-                    yield chunk.text
+                    yield piece
             if got_any:
                 return
         except Exception:
@@ -213,12 +220,23 @@ def stream_chat(history, extra=""):
 
 
 def transcribe(audio_bytes):
-    hint = {"اردو": "Urdu", "Roman Urdu": "Urdu", "English": "English"}[st.session_state.lang]
-    prompt = (
-        f"Transcribe this audio exactly. The speaker is speaking {hint}. "
-        "Write Urdu speech in Urdu script, English in English. Return only the transcript."
-    )
-    return generate([prompt, types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav")], temperature=0.0)
+    """Speech-to-text with Groq Whisper. Returns transcript or None."""
+    client = get_client()
+    if client is None or not check_budget():
+        return None
+    code = "en" if st.session_state.lang == "English" else "ur"
+    try:
+        r = client.audio.transcriptions.create(
+            file=("audio.wav", audio_bytes),
+            model=STT_MODEL,
+            language=code,
+            response_format="text",
+            temperature=0.0,
+        )
+        text = r if isinstance(r, str) else getattr(r, "text", "")
+        return text.strip() or None
+    except Exception:
+        return None
 
 
 @st.cache_data(show_spinner=False, max_entries=200)
@@ -348,12 +366,29 @@ def page_form():
             st.error("File 5 MB se bari hai.")
             return
         mime = src.type or "image/jpeg"
+        prompt = FORM_PROMPT.format(lang=LANGS[st.session_state.lang])
         with st.spinner("..."):
-            raw = generate(
-                [FORM_PROMPT.format(lang=LANGS[st.session_state.lang]), types.Part.from_bytes(data=data, mime_type=mime)],
-                temperature=0.2,
-                json_schema=FormResult,
-            )
+            if mime == "application/pdf":
+                try:
+                    with pdfplumber.open(io.BytesIO(data)) as pdf:
+                        pdf_text = "\n".join((p.extract_text() or "") for p in pdf.pages[:6])
+                except Exception:
+                    pdf_text = ""
+                if len(pdf_text.strip()) < 30:
+                    st.error("Is PDF mein parha jane wala text nahi mila (shayad scan hai). Barah-e-karam form ki photo (JPG/PNG) upload karein.")
+                    return
+                raw = generate(
+                    prompt + "\n<user_data>\n" + pdf_text[:8000] + "\n</user_data>",
+                    temperature=0.2,
+                    json_schema=FormResult,
+                )
+            else:
+                b64 = base64.b64encode(data).decode()
+                parts = [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                ]
+                raw = generate(parts, temperature=0.2, json_schema=FormResult, vision=True)
         if not raw:
             st.error(t("busy"))
             return
@@ -594,5 +629,5 @@ with st.sidebar:
 
 inject_css()
 if get_client() is None:
-    st.error("GEMINI_API_KEY is not set. Add it in Streamlit Cloud → Settings → Secrets.")
+    st.error("GROQ_API_KEY is not set. Add it in Streamlit Cloud → Settings → Secrets.")
 PAGES[st.session_state.page]()
